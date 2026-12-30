@@ -1,22 +1,31 @@
-### LLM Reference
+# Just 2.0 — compact language reference (for LLMs writing Just code)
 
-1. Types: `number`, `string`, `bool`, `array`, `object`, `null`.
-2. Variables: `let` (mutable), `const` (immutable). Block-scoped.
-3. Operators: `+ - * / %`, `== != < > <= >=`, `=== !==` (type+value), `&&/and ||/or !/not`.
-4. `+` with string = concatenation. All other math coerces to number.
-5. Functions: `func name(params) { return expr }`. Lambdas: `func(params) { return expr }` capture variables **by value** (copy).
-6. Control: `if/else`, `while`, `for (let i=0; i<n; i=i+1)`. `break/continue`.
-7. Errors: `try/catch/finally`, `throw (value)`. Division by zero, modulo by zero, stack overflow are catchable.
-8. Arrays: `[1,2,3]` support **negative indices** (`arr[-1]` last element).
-9. Objects: `{key: value}`. Access: `obj.key`. Assign: `obj.key = value`. `obj.key += 1` works.
-10. Imports: `import "file.just"` (once per file, global scope).
-11. Sandbox: `just_init_ex(flags)` gates `exec`, `read/write`, `http_*`, `load_plugin`, `db_*`.
-12. Key built-ins: `print`, `len`, `type`, `json`/`json_parse`, `http_get`/`http_post`, `read`/`write`, `map`/`filter`, `db_open`/`db_query`.
-13. Strings: `upper`, `lower`, `trim`, `split`, `join`, `replace`, `contains`, `substr`, `starts_with`, `ends_with`.
-14. Math: `sqrt`, `pow`, `abs`, `min`, `max`, `floor`, `ceil`, `round`, `random`, `clamp`. Constants: `PI`, `E`.
-15. Arrays helpers: `array_push`, `array_pop`, `first`, `last`, `reverse`, `sort`, `slice`, `concat`, `unique`, `sum`, `index_of`, `includes`.
-16. Object helpers: `keys`, `values`, `has`, `entries`, `merge`.
-17. System: `exec(cmd)`, `sleep(ms)`, `env(name)`, `now(format?)`.
-18. Functions return `null` if no `return`. Semicolons optional. Comments: `//` and `/* */`.
+Syntax is JavaScript-like. Semicolons optional. `//` and `/* */` comments. Strict mode: undefined variables/functions, assignment to undeclared names, and property access on `null` are runtime errors.
 
-Full function list in README.
+```just
+let x = 1, y = 2          // mutable      const K = 3   // no reassignment
+func f(a, b = 2, ...rest) { return a + b }      // hoisted; defaults + rest
+let g = x => x * 2;  let h = (a, b) => a + b     // arrows
+let o = { name: "a", "k k": 1, [expr]: 2, x, y } // object literal (shorthand, computed keys)
+o.name  o["k k"]  o?.a?.b  o.f()  // `this` = o inside f
+a[0]  a[-1]  a.length  s[0]  s.length   // strings index/measure by character (UTF-8)
+grid[y][x] += 1;  o.a.b = 5       // nested assignment
+`hp=${hp}`                        // template string
+c ? a : b     a ?? b     && || !  (also and/or/not; short-circuit; && and || return an operand: name || "anon")
+** % & | ^ ~ << >>   += -= *= /= %= ++ --
+if (c) {} else if (d) {} else {}      while (c) {}      do {} while (c)
+for (let i = 0; i < n; i++) {}        for (v in arr) {}   for (i, v in arr) {}
+for (k, v in obj) {}   for (ch in "str") {}   for (i in 5) {}     // break / continue
+switch (v) { case 1, 2: ...  default: ... }   // no fall-through
+try {} catch (e) {} finally {}        throw "msg"  // or any value
+import "other.just"
+```
+
+- Method-call sugar: `x.f(a)` == `f(x, a)` for any function (`list.push(1)`, `s.upper()`, `xs.map(x => x * 2)`).
+- Closures capture variables by reference. `==` compares arrays/objects by content. `+` concatenates if either side is a string.
+- `sort(a, cmp)` returns a new array; `shuffle` is in place; `remove(a, i)` / `remove(o, key)`; `insert(a, i, v)`.
+- Random: `random()`, `random(n)`, `random(a,b)`, `random_int(a,b)` inclusive, `seed(n)`.
+- Time: `clock()` (monotonic s), `time()` (unix s).  Format: `format("%5.2f %d %s %x", ...)`.
+- Globals: `PI`, `E`, `ARGS` (script arguments).  Test existence with `defined("name")`.
+- Full function list: see README.md → Standard library.
+- **Not built in:** databases and HTTP. Call `load_plugin("just_sqlite")` before any `db_*`, and `load_plugin("just_http")` before `http_get` / `http_post`. See docs/libraries.md.

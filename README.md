@@ -1,590 +1,282 @@
-# Just Language
+# Just
 
-*A lightweight embeddable scripting language written in pure C.*
+A small, embeddable scripting language written in C. The core is `just.c` + `just.h` (plus `re.c`): closures, modules, exceptions, a garbage collector, capability switches and a C API for embedding in games and tools.
 
-**Current version: 1.0.0**
-
----
-
-## What is Just?
-
-**Just** is a small scripting language built from scratch in C.
-
-- **Single binary** — no runtime, no package manager. Optional libraries (SQLite, HTTPS) are baked in at link time, not loaded from separate DLLs/.so files at runtime
-- **Cross-platform** — Windows and Linux from the same code
-- **Familiar syntax** — if you know JavaScript or Python, you'll feel at home
-- **Tracing GC** — mark-and-sweep garbage collector with a configurable threshold
-- **Thread-safe** — a single interpreter instance can be called from multiple threads safely (calls are serialized internally); separate instances run fully in parallel
-- **Modules** — split code across files with `import`
-- **C plugins** — extend the language with native code (graphics/audio, custom I/O, anything)
-- **Structured error handling** — `try` / `catch` / `finally` / `throw`, with catchable runtime errors instead of crashes (division by zero, stack overflow, etc.)
-- **Closures & lambdas** — `func(x) { ... }` expressions with capture-by-value
-- **Capability-based sandboxing** — turn off file, network, exec, plugin, or database access per-interpreter
-- **Resource limits** — cap iterations, call depth, and token count to safely run untrusted scripts
-- **Regex** — built in, always available, zero extra setup
-- **100+ builtins** — JSON, HTTP(S), files, strings, math, collections, regex, SQLite, and more
-- **SQLite built-in** — full database support out of the box (optional at build time)
-- **HTTPS built-in** — TLS-encrypted requests via mbedTLS (optional at build time)
-
-It compiles in seconds and runs anywhere. Good for automation scripts, configuration with logic, learning how languages work, or embedding into larger C/C++ projects — including ones that need to run scripts from untrusted sources, or call into the same interpreter from multiple threads.
-
----
-
-## Quick Start
-
-### Build
-
-**Windows (MinGW), with the interactive build script:**
-
-```
-build.bat
-```
-
-It asks whether to include SQLite and/or HTTPS and produces `just.exe` either way. See [Building](#building) below for what files need to be present for each.
-
-**One command, no script, any platform — see [Building](#building) for the full breakdown of flags.**
-
-### Run a script
-
-```
-just hello.just
-```
-
-### Or try the REPL
-
-```
-just
-```
-
-**hello.just:**
+> **New in 2.0: databases and HTTP/HTTPS are no longer part of the core.** They are optional libraries in [`libs/`](docs/libraries.md). Scripts that use `db_*` or `http_*` must load them first. See the [changelog](CHANGELOG.md).
 
 ```just
-print("Hello from Just!")
+const enemies = [{ name: "orc", hp: 30 }, { name: "bat", hp: 8 }]
+
+func damage(target, amount) {
+    target.hp -= amount
+    return target.hp <= 0
+}
+
+for (e in enemies) {
+    if (damage(e, 10)) { print(`${e.name} is dead`) }
+    else               { print(`${e.name} has ${e.hp} hp left`) }
+}
 ```
 
----
+## Contents
+1. [Quick start](#quick-start)
+2. [Language tour](#language-tour)
+3. [Standard library](#standard-library)
+4. [Errors and strict mode](#errors-and-strict-mode)
+5. [Embedding in C](#embedding-in-c)
+6. [Building](#building)
+7. [Upgrading from 1.x](#upgrading-from-1x)
 
-## Syntax at a Glance
+## Quick start
+
+```
+just                     # REPL
+just game.just a b       # run a script; ARGS == ["a", "b"]
+just -e "print(1 + 2)"   # run a snippet
+just --lenient x.just    # run in lenient mode (see "Errors and strict mode")
+```
+
+An uncaught error prints the message, the line and a call stack, and the process exits with code 1.
+
+## Language tour
+
+### Values and variables
+Types: `null`, `bool`, `number` (64-bit float), `string`, `array`, `object`, `function`.
 
 ```just
-// Variables
-let name = "Just"
-const version = 1
+let x = 10          // mutable
+const PI2 = PI * 2  // cannot be reassigned (the value itself may still be mutated)
+let a = 1, b = 2    // several at once
+let n               // null
+```
+Scopes are lexical: every `{ }` block that declares something gets its own scope. Assigning to an undeclared name is an error (declare it with `let`).
 
-// Objects
-let user = { name: "Alex", age: 25 }
+### Operators
+| | |
+|---|---|
+| arithmetic | `+ - * / % **` (`**` is right-associative; `/` and `%` by zero are errors) |
+| comparison | `== != < > <= >=` (`==` compares arrays/objects by content), `===` / `!==` also compare types |
+| logic | `&& \|\| !` or `and or not` — short-circuiting; `&&`/`\|\|` return one of their operands (`name \|\| "anon"`) |
+| bitwise | `& \| ^ ~ << >>` |
+| other | `c ? a : b`, `a ?? b` (default if null), `a?.b` (null-safe access), `+=  -=  *=  /=  %=  ++  --` |
 
-// Arrays (support negative indices)
-let items = [1, 2, 3]
-print(items[-1])   // 3
+`+` concatenates when either side is a string: `"hp: " + 5`.
 
-// Functions
-func greet(name) {
-    return "Hello, " + name
-}
+### Strings
+```just
+let s = "line\n\ttab \"quoted\" \u00e9 \x41"
+let t = `hp=${hp}, next=${hp + 1}`     // template string, any expression inside ${ }
+s[0]  s[-1]  s.length                  // indexing and length count characters (UTF-8 aware)
+```
 
-// Closures / lambdas
-let square = func(x) { return x * x }
-print(square(5))   // 25
-
-// Logical operators — both keyword and symbol forms work
-if (user.age >= 18 and user.age < 65) {
-    print("Adult")
-}
-if (user.age >= 18 && !false) {
-    print("Also adult")
-}
-
-// Loops
-for (let i = 0; i < 5; i = i + 1) {
-    print(i)
+### Control flow
+```just
+if (x > 0) { ... } else if (x == 0) { ... } else { ... }
+if x > 0 { ... }                       // parentheses are optional
+while (cond) { ... }       do { ... } while (cond)
+for (let i = 0; i < 10; i++) { ... }
+for (v in array) { ... }               // values
+for (i, v in array) { ... }            // index, value
+for (k, v in object) { ... }           // key, value
+for (ch in "text") { ... }             // characters (UTF-8 aware)
+for (i in 5) { ... }                   // 0..4
+break   continue   return
+```
+`switch` has no fall-through; `case a, b:` matches several values and `break` is optional:
+```just
+switch (state) {
+    case "idle", "wait": print("resting")
+    case "run":          print("running")
+    default:             print("?")
 }
 ```
 
-> **🤖 For LLMs/AI assistants:** See [`LLM-reference.md`](LLM-reference.md) — a concise technical reference optimized for AI code generation.
+### Functions and closures
+```just
+func add(a, b = 1, ...rest) { return a + b + rest.length }   // defaults and rest parameters
+let sq = x => x * x                                          // arrow function
+let mul = (a, b) => a * b
+let big = func(x) { return x * 1000 }                        // function expression
+```
+Functions declared with `func name` are hoisted, so they can be used before their definition. Closures capture variables **by reference**:
 
----
+```just
+func counter() {
+    let n = 0
+    return { inc: func() { n++; return n }, get: () => n }
+}
+let c = counter()
+c.inc(); c.inc()
+print(c.get())    // 2
+```
 
-## Error Handling
+### Arrays and objects
+```just
+let a = [1, 2, 3]
+a[0] = 9;  a[-1];  a.length;  a[a.length] = 4      // assigning at index == length appends
+let o = { name: "orc", "hit points": 30, [key]: 1, x, y }   // quoted/computed keys, shorthand
+o.name;  o["hit points"];  o.pos.x = 5;  grid[y][x] += 1   // nested assignment works
+```
+Methods: a function stored in an object gets `this` when called as `o.f()`.
+**Method-call syntax works for every function**: `x.f(a)` is the same as `f(x, a)`, so `list.push(1)`, `name.upper()`, `nums.map(x => x * 2).filter(x => x > 4)` all work.
 
-Runtime failures that used to crash the interpreter now raise **catchable** errors: division/modulo by zero, exceeding the call-depth limit, and explicit `error()`/`throw` calls.
-
+### Errors
 ```just
 try {
-    let x = 5 / 0
+    risky()
 } catch (e) {
-    print("Caught:", e)
+    print("failed:", e)
+} finally {
+    cleanup()
+}
+throw "message"          // or throw any value: throw { code: 404 }
+```
+
+### Modules
+```just
+import "lib/math.just"     // runs the file once in the global scope
+```
+Paths are tried relative to the working directory, then to the directory of the main script.
+
+## Standard library
+
+| Area | Functions |
+|---|---|
+| Output / input | `print` `input` `debug` `dump` `help` |
+| Types | `type` `int` `float`/`number` `str` `bool` `is_number` `is_string` `is_bool` `is_array` `is_object` `is_function` `is_null` `is_nan` |
+| Arrays | `len` `push` `pop` `shift` `unshift` `insert(a,i,v)` `remove(a,i)` `clear` `slice` `concat` `reverse` `sort(a [,cmp])` `unique` `first` `last` `index_of` `includes` `join` `range` `fill(n,v)` `shuffle` `choice` `copy` `clone` |
+| Functional | `map` `filter` `reduce` `find` `some` `every` |
+| Objects | `keys` `values` `entries` `from_entries` `has` `remove(o,key)` `merge` `copy` `clone` |
+| Strings | `upper` `lower` `trim` `split` `replace` `substr` `starts_with` `ends_with` `contains` `repeat` `pad_start` `pad_end` `chr` `ord` `format("%5.2f %d %s %x", ...)` |
+| Regex | `regex_match` `regex_find` `regex_find_all` `regex_replace` |
+| Math | `sqrt` `pow` `abs` `min` `max` `floor` `ceil` `round` `trunc` `sign` `clamp` `lerp` `fract` `mod` `hypot` `dist(x1,y1,x2,y2)` `deg` `rad` `sin cos tan asin acos atan atan2` `log` `exp`; constants `PI` `E` |
+| Random | `random()` `random(n)` `random(a,b)` `random_int(a,b)` (inclusive) `seed(n)` for reproducible runs |
+| Time | `clock()` monotonic seconds, `time()` unix seconds, `now()` date string, `sleep(ms)` |
+| JSON | `json` `json_parse` `read_json` `write_json` `import_json` `export` |
+| Files / paths | `read` `write` `exists` `dirname` `basename` `extname` `join_path` |
+| System | `exec` `env` `exit(code)` `load_plugin` `watch` `task` |
+| Debug | `assert(cond, msg)` `defined("name")` `gc()` `gc_get_count` `gc_get_allocations` |
+| Terminal | `red green yellow blue magenta cyan bold` |
+
+`sort` is a stable merge sort and returns a **new** array. Without a comparator it orders numbers numerically and strings alphabetically; with one, `cmp(a, b)` returns a negative number, zero, or a positive number.
+
+### Libraries
+Not built in. Load them when you need them ([full reference](docs/libraries.md), [write your own](docs/writing-libraries.md)):
+
+```just
+load_plugin("just_sqlite")   // db_open, db_query, db_prepare, ...
+load_plugin("just_http")     // http_get, http_post
+```
+
+## Errors and strict mode
+
+By default Just is **strict**, to catch typos early. These are runtime errors (catchable with `try`/`catch`):
+
+- reading an undefined variable, calling an undefined function
+- assigning to an undeclared variable, reassigning a `const`
+- reading a property of `null` (use `a?.b`), writing outside an array
+- division/modulo by zero, calling a non-function, exceeding the call depth or the C stack
+- an error inside a built-in (bad arguments, failed file/network/database call): catchable like any other
+- a loop running more than `MAX_ITERATIONS` iterations (default 100 million)
+
+Reading a missing property of an *object* still gives `null`. To get the old forgiving behaviour run `just --lenient`, or call `just_set_strict(j, false)` from C. Use `defined("name")` to test whether a name exists.
+
+Error messages carry the script name, line number and a call stack:
+```
+ERROR game.just(line 12): Undefined variable 'scoer'
+  Call stack (innermost first):
+    at update()
+    at tick()
+```
+
+## Embedding in C
+
+```c
+#include "just.h"
+
+static Value* native_clamp01(JustState *j, Value **args, int n) {
+    double v = n ? just_as_number(args[0]) : 0;
+    return just_number(v < 0 ? 0 : v > 1 ? 1 : v);
 }
 
-// throw supports both strings and structured objects
-try {
-    throw ({ code: 404, message: "not found" })
-} catch (e) {
-    print(e.code, e.message)   // 404 not found
-}
+int main(void) {
+    JustState *j = just_init();                    // or just_init_ex(JUST_CAP_FILES | JUST_CAP_NET)
+    just_register_function(j, "clamp01", native_clamp01);
+    just_set_var(j, "player", just_object_new(j));
+    just_eval_file(j, "main.just");                // defines update(dt), draw() ...
 
-// finally always runs, even when the try block returns
-func withCleanup() {
-    try {
-        return "ok"
-    } finally {
-        print("cleanup ran")
+    for (;;) {                                     // game loop
+        Value *dt[1] = { just_number(0.016) };
+        just_call(j, "update", dt, 1);             // call a script function by name
+        if (just_had_error(j)) break;
     }
-}
-withCleanup()
-```
-
----
-
-## Closures & Lambdas
-
-Anonymous functions capture the enclosing scope **by value** at the moment they're created:
-
-```just
-func make_adder(n) {
-    return func(x) { return x + n }
-}
-
-let add5 = make_adder(5)
-let add10 = make_adder(10)
-
-print(add5(1))    // 6
-print(add10(1))   // 11
-```
-
-Lambdas work anywhere a value is expected — as arguments to `filter`, `map`, `reduce`, stored in variables, or called directly. Because capture is by value, a lambda assigned to a `let` can't call itself recursively — use a named `func` for recursion instead.
-
----
-
-## Regex
-
-Built directly into the core (via [tiny-regex-c](https://github.com/kokke/tiny-regex-c), public domain) — no build flag, no setup, always available.
-
-```just
-print(regex_match("hello world", "world"))          // true
-print(regex_find("id=42", "\\d+"))                   // "42"
-print(regex_find_all("a1 b22 c333", "\\d+"))         // ["1", "22", "333"]
-print(regex_replace("x1y2z3", "\\d", "#"))           // "x#y#z#"
-```
-
-Supports: `. ^ $ * + ? [abc] [^abc] [a-z] \s \S \w \W \d \D`. Does **not** support capture groups, alternation (`|`), or `{n,m}` repetition — it's intentionally minimal, good for validation/extraction, not a full PCRE replacement. Like any naive backtracking regex engine, avoid running untrusted patterns against untrusted, attacker-sized input.
-
----
-
-## Modules (import)
-
-Split your code across multiple files with `import`:
-
-**math.just:**
-
-```just
-func add(a, b) {
-    return a + b
-}
-
-func multiply(a, b) {
-    return a * b
+    just_destroy(j);
 }
 ```
 
-**main.just:**
-
-```just
-import "math.just"
-
-print(add(10, 20))       // 30
-print(multiply(5, 6))    // 30
-```
-
-Imports are loaded once and share the global scope. Good for organizing larger projects.
-
----
-
-## Built-in Functions
-
-| Category        | Functions                                                                                                                                                                              |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Output**      | `print`                                                                                                                                                                               |
-| **Types**       | `type`, `int`, `str`, `bool`, `is_number`, `is_string`, `is_bool`, `is_array`, `is_object`, `is_function`, `is_null`                                                                  |
-| **Input**       | `input`                                                                                                                                                                               |
-| **Strings**     | `upper`, `lower`, `trim`, `split`, `join`, `replace`, `contains`, `len`, `starts_with`, `ends_with`, `repeat`, `substr`, `pad_start`, `pad_end`                                      |
-| **Regex**       | `regex_match`, `regex_find`, `regex_find_all`, `regex_replace`                                                                                                                        |
-| **Math**        | `sqrt`, `pow`, `abs`, `min`, `max`, `floor`, `ceil`, `round`, `random`, `sin`, `cos`, `tan`, `log`, `exp`, `clamp`                                                                    |
-| **Constants**   | `PI`, `E`                                                                                                                                                                             |
-| **Paths**       | `dirname`, `basename`, `extname`, `join_path`                                                                                                                                        |
-| **JSON**        | `json`, `json_parse`, `read_json`, `write_json`, `export`, `import_json`                                                                                                             |
-| **HTTP(S)**     | `http_get`, `http_post` (both transparently support `http://` and `https://` URLs)                                                                                                   |
-| **Files**       | `read`, `write`, `exists`                                                                                                                                                             |
-| **Time**        | `now`, `sleep`                                                                                                                                                                        |
-| **System**      | `exec`, `env`, `load_plugin`                                                                                                                                                          |
-| **Modules**     | `import`                                                                                                                                                                              |
-| **Collections** | `len`, `range`, `filter`, `map`, `reduce`, `find`, `keys`, `values`, `entries`, `has`, `merge`, `array_push`, `array_pop`, `first`, `last`, `reverse`, `sort`, `slice`, `concat`, `unique`, `sum`, `index_of`, `includes` |
-| **Colors**      | `red`, `green`, `blue`, `yellow`, `magenta`, `cyan`, `bold`                                                                                                                           |
-| **Debug**       | `debug`, `dump`, `error`, `help`, `task`, `watch`, `gc_get_count`, `gc_get_allocations`                                                                                              |
-| **SQLite**      | `db_open`, `db_close`, `db_query`, `db_exec`, `db_prepare`, `db_bind`, `db_step`, `db_finalize`, `db_last_insert_id`, `db_changes`, `db_begin`, `db_commit`, `db_rollback`, `db_error` |
-
----
-
-## Security & Sandboxing
-
-Just can restrict what a script is allowed to do. This is useful when running scripts you don't fully trust (plugins, user-submitted automation, config files with logic, etc.) via the C API:
-
-```c
-#include "just.h"
-
-// Only allow pure computation — no files, network, exec, plugins, or DB.
-// This is also a good fit for "config file with logic" use cases: the
-// script can compute values but can't touch the outside world.
-JustState *j = just_init_ex(0);
-
-// Or pick specific capabilities:
-JustState *j2 = just_init_ex(JUST_CAP_FILES | JUST_CAP_NET);
-
-// just_init() is unchanged and grants everything:
-JustState *full = just_init();   // == just_init_ex(JUST_CAP_ALL)
-```
-
-| Flag              | Gates                          |
-| ----------------- | ------------------------------- |
-| `JUST_CAP_EXEC`    | `exec()`                        |
-| `JUST_CAP_FILES`   | `read`, `write`, `exists`, `read_json`, `write_json` |
-| `JUST_CAP_NET`     | `http_get`, `http_post`         |
-| `JUST_CAP_PLUGIN`  | `load_plugin()`                 |
-| `JUST_CAP_DB`      | all `db_*` functions            |
-| `JUST_CAP_ALL`     | everything (default via `just_init()`) |
-
-A script that tries a disabled capability gets a catchable runtime error rather than crashing or silently succeeding. Regex has no capability flag — it's always available since it can't reach outside the interpreter.
-
-### Resource Limits
-
-Also aimed at running untrusted or long scripts safely:
-
-```c
-just_set_max_iterations(j, 1000000);   // cap on loop iterations
-just_set_max_call_depth(j, 100);       // cap on recursion depth
-just_set_max_tokens(j, 500000);        // cap on parsed token count
-
-just_gc_set_threshold(j, 20000);       // allocations before an auto GC pass
-int live = just_gc_get_count(j);       // currently live GC-tracked values
-int total = just_gc_get_allocations(j);// allocations since last collection
-```
-
-Defaults (overridable at compile time via `#define` before including `just.h`, or at runtime via the setters above): `MAX_ITERATIONS`, `MAX_CALL_DEPTH` (150), `MAX_TOKENS`, `GC_THRESHOLD` (50000), among others — see `just.h`.
-
----
-
-## Thread Safety
-
-A single `JustState` instance can now be shared across threads safely — calls to `just_eval`, `just_eval_file`, `just_call`, and the variable/GC/registration API are internally serialized (similar in spirit to Python's GIL: queued, not truly parallel, but never racing or corrupting state). Separate `JustState` instances remain fully independent and run in true parallel on separate threads with no shared locking at all.
-
-```c
-JustState *shared = just_init();
-// safe to call just_eval(shared, ...) / just_call(shared, ...) from multiple
-// worker threads concurrently — they'll be serialized, not corrupted
-```
-
----
-
-## Calling Just Functions from C (`just_call`)
-
-For host applications that call the same Just function repeatedly — once per frame in a game loop, once per request in a server — `just_call` invokes an already-defined function directly without re-tokenizing a call-expression string through `just_eval()` every time:
-
-```c
-just_eval(j, "func update(dt) { ... }");   // define once
-
-// then, every frame:
-Value *args[1] = { just_number(delta_time) };
-Value *result = just_call(j, "update", args, 1);
-```
-
----
-
-## HTTPS (Optional, mbedTLS)
-
-`http_get`/`http_post` transparently support `https://` URLs when built with mbedTLS (see [Building](#building)). Without it (`-DJUST_NO_TLS`), `https://` calls return an empty string with a clear error message — `http://` always works either way.
-
-**Known limitation (v1):** certificate verification is disabled — there's no cross-platform way to reliably locate a trusted CA bundle (especially on older Windows versions), so this is deferred rather than shipped half-working. Connections are encrypted (safe from passive eavesdropping) but not verified against a certificate authority (not safe from an active man-in-the-middle). Treat it accordingly — fine for calling APIs over your own network/VPN or trusted infrastructure, not yet for handling untrusted/adversarial network paths.
-
----
-
-## SQLite Built-in (Optional, Zero Dependencies)
-
-Just can bundle **SQLite** directly in the binary — no external libraries needed. It's opt-in at build time: drop `sqlite3.c`/`sqlite3.h` next to `just.c` and build normally (or answer "yes" in `build.bat`). Build with `-DJUST_NO_SQLITE` to leave it out entirely.
-
-```just
-let db = db_open("app.db")
-
-// Create table
-db_query(db, "CREATE TABLE IF NOT EXISTS users (id INTEGER, name TEXT, age INTEGER)")
-
-// Insert data with transaction
-db_begin(db)
-db_query(db, "INSERT INTO users VALUES (1, 'Alex', 25)")
-db_query(db, "INSERT INTO users VALUES (2, 'Bob', 30)")
-db_commit(db)
-
-// Query data
-let users = db_query(db, "SELECT * FROM users")
-print(users)  // [{id: 1, name: Alex, age: 25}, ...]
-
-// Safe prepared statements (protects against SQL injection)
-let stmt = db_prepare(db, "SELECT * FROM users WHERE age > ?")
-db_bind(stmt, 1, 25)
-
-while true {
-    let row = db_step(stmt)
-    if row == null { break }
-    print(row.name, "is", row.age, "years old")
-}
-db_finalize(stmt)
-
-// Get last inserted ID
-let id = db_last_insert_id(db)
-print("Last ID:", id)
-
-db_close(db)
-```
-
-**SQLite Functions:**
-
-| Function                  | Description                             |
-| ------------------------- | ---------------------------------------- |
-| `db_open(filename)`       | Open or create database                 |
-| `db_close(db)`            | Close database                          |
-| `db_query(db, sql)`       | Execute SQL (returns array for SELECT)  |
-| `db_exec(db, sql)`        | Alias for db_query                      |
-| `db_prepare(db, sql)`     | Prepare statement                       |
-| `db_bind(stmt, idx, val)` | Bind value (NULL, number, string, bool) |
-| `db_step(stmt)`           | Fetch next row (returns object or null) |
-| `db_finalize(stmt)`       | Finalize statement                      |
-| `db_last_insert_id(db)`   | Last auto-increment ID                  |
-| `db_changes(db)`          | Number of changed rows                  |
-| `db_begin(db)`            | Start transaction                       |
-| `db_commit(db)`           | Commit transaction                      |
-| `db_rollback(db)`         | Rollback transaction                    |
-| `db_error(db)`            | Last error message                      |
-
-Gated by `JUST_CAP_DB` — see [Security & Sandboxing](#security--sandboxing).
-
----
-
-## C API (Embedding)
-
-Just is designed to be embedded in C/C++ projects:
-
-```c
-#include "just.h"
-
-JustState *j = just_init();               // or just_init_ex(capabilities) for a sandboxed instance
-
-// Register C functions
-just_register_function(j, "c_hello", c_hello);
-
-// Set variables
-Value *player = just_object_new(j);
-just_object_set(player, "health", just_number(100));
-just_set_var(j, "player", player);
-
-// Execute script
-just_eval_file(j, "game_logic.just");
-
-// Get result
-Value *result = just_get_var(j, "result");
-
-// Call a specific function repeatedly without re-parsing (e.g. per frame)
-Value *args[1] = { just_number(0.016) };
-just_call(j, "update", args, 1);
-
-just_destroy(j);
-```
-
-**C API Functions:**
-
-| Function                                | Description                                  |
-| ---------------------------------------- | --------------------------------------------- |
-| `just_init()`                           | Create interpreter state with full capabilities |
-| `just_init_ex(capabilities)`             | Create interpreter state with a specific capability set |
-| `just_destroy(j)`                       | Destroy interpreter                          |
-| `just_eval(j, code)`                    | Execute string                               |
-| `just_eval_file(j, filename)`           | Execute file                                 |
-| `just_call(j, func_name, args, argc)`   | Call an already-defined function directly, no re-parsing |
-| `just_register_function(j, name, func)` | Register C function                          |
-| `just_get_var(j, name)`                 | Get variable                                 |
-| `just_set_var(j, name, val)`            | Set variable                                 |
-| `just_set_const(j, name, val)`          | Set constant                                 |
-| `just_number(n)` / `just_string(s)` / `just_bool(b)` / `just_null()` | Create primitive values |
-| `just_object_new(j)` / `just_object_set/get/has` | Create and manipulate objects           |
-| `just_array_new(j)` / `just_array_push/get/set/length` | Create and manipulate arrays       |
-| `just_to_json(j, v)` / `just_from_json(j, json)` | Convert between `Value*` and JSON strings |
-| `just_to_string(j, v)`                  | Stringify a value                            |
-| `just_gc_collect(j)`                    | Run garbage collector                        |
-| `just_gc_set_threshold(j, n)`           | Set allocations-before-auto-GC threshold     |
-| `just_gc_get_count(j)` / `just_gc_get_allocations(j)` | Inspect GC state                |
-| `just_set_max_iterations/call_depth/tokens(j, n)` | Set resource limits                |
-| `just_print_state(j)`                   | Dump interpreter state to stdout (debugging) |
-| `just_version()` / `just_version_major/minor/patch()` | Query the linked library version    |
-
-All of the above are safe to call concurrently on the same `JustState` from multiple threads (see [Thread Safety](#thread-safety)).
-
----
-
-## C Plugins
-
-Write native functions in C and call them from Just. Plugin loading is thread-safe. Plugins are entirely separate from the core build — the core interpreter never needs to know a plugin exists until `load_plugin()` is called at runtime.
-
-**myplugin.c:**
-
-```c
-#include "just.h"
-
-Value* double_number(JustState *j, Value **args, int count) {
-    double x = args[0]->data.number;
-    return just_number(x * 2);
-}
-
-void init_plugin(void (*register_func)(const char*, NativeFunc)) {
-    register_func("double", double_number);
-}
-```
-
-Build it as a shared library (`gcc -shared -fPIC myplugin.c -o myplugin.so`) and, importantly, **build the core `just` executable itself with `-rdynamic`** (already the default in `build.bat` and the commands below) — without it, any plugin that calls back into `just_*` functions (i.e. almost any useful plugin) fails to load with a silent "undefined symbol" error.
-
-**In Just:**
-
-```just
-load_plugin("myplugin")
-print(double(21))  // 42
-```
-
-Gated by `JUST_CAP_PLUGIN` — see [Security & Sandboxing](#security--sandboxing).
-
----
+- **Values** you create with `just_number/just_string/just_object_new/...` are adopted by the garbage collector when you pass them to the interpreter. Objects/arrays created with `just_object_new(j)` / `just_array_new(j)` adopt their children automatically.
+- A `Value*` returned by `just_call` / `just_eval` stays valid until the next call into the interpreter. Copy what you need (or store it with `just_set_var`).
+- The collector runs automatically at safe points (statement boundaries) — also in the middle of long loops inside functions. `just_gc_set_threshold(j, n)` sets the minimum interval; the actual interval grows with the live heap.
+- `just_call_value(j, fn, args, argc)` calls a function value (e.g. a callback a script stored in a variable).
+- Other API: `just_set_const`, `just_get_var`, `just_set_args`, `just_set_script_name`, `just_set_strict`, `just_set_max_call_depth`, `just_set_max_iterations`, `just_to_json`, `just_from_json`.
+- Each call is guarded by a mutex, so a state can be used from several threads, one call at a time.
+- **Sandbox:** `JUST_CAP_EXEC | FILES | NET | PLUGIN | DB` control what scripts may touch (`NET` and `DB` are checked by the libraries; `just_init()` enables everything); `just_init_ex(0)` gives a pure-computation interpreter. `import` needs `JUST_CAP_FILES`.
+- Stack: the interpreter recurses on the C stack (~1 KB per script call). It measures its own stack use and raises a script error instead of crashing: the default is 1000 calls / 700 KB, so it is safe on a 1 MB thread stack. If your thread has more, raise `just_set_max_call_depth` and `just_set_stack_limit` together (the `just` executable runs on a 256 MB stack and allows 100000 nested calls).
+- Memory: parsed scripts that define functions are freed by the GC once no closure references them, so calling `just_eval` with code that defines functions every frame does not leak (prefer `just_call` for per-frame calls anyway).
 
 ## Building
 
-Just's core (`just.c`/`just.h`/`main.c`) always compiles with a single command — no CMake, no complicated build system. This assumes you keep the extra libraries (SQLite, mbedTLS, regex) in a `src/` folder next to `just.c`, the same way this project is already set up. SQLite and HTTPS are optional — turn them on or off by adding/removing one flag. Regex is always included, no setup needed.
-
-**Important:** All build commands assume you're in the `src/` folder. First do:
-```bash
-cd src
+Linux / macOS:
 ```
-
----
-
-### 1. Core only — no SQLite, no HTTPS
-
-**Smallest binary (~167 KB).** Good starting point if you're not sure yet what you need.
-
+make              # ./just, core only
+make sqlite       # just_sqlite.so
+make http         # just_http.so (needs the mbedTLS development package)
+make test         # core tests
+make test-libs    # library tests
 ```
-# Linux
-gcc -std=c11 -O2 -pthread -rdynamic -DJUST_NO_SQLITE -DJUST_NO_TLS just.c main.c -o just -ldl -lm
-
-# Windows (MinGW)
-gcc -std=c11 -O2 -pthread -Wl,--export-all-symbols -DJUST_NO_SQLITE -DJUST_NO_TLS just.c main.c -o just.exe -lws2_32 -lm
+Windows (MinGW-w64):
 ```
-
----
-
-### 2. With SQLite (no HTTPS)
-
-Make sure `src/sqlite3.c` and `src/sqlite3.h` are present.
-
+build.bat         # just.exe, core only
+build.bat all     # core + libraries, see docs/libraries.md for Mbed TLS
 ```
-# Linux
-gcc -std=c11 -O2 -pthread -rdynamic -DJUST_NO_TLS just.c main.c -o just -ldl -lm
-
-# Windows (MinGW)
-gcc -std=c11 -O2 -pthread -Wl,--export-all-symbols -DJUST_NO_TLS just.c main.c -o just.exe -lws2_32 -lm
+By hand:
 ```
-
-> `-DJUST_NO_SQLITE` is **not** passed — SQLite is included automatically when `sqlite3.c` is found.
-
----
-
-### 3. With HTTPS (no SQLite)
-
+gcc -std=c11 -O2 -pthread -D_GNU_SOURCE src/just.c src/main.c -o just -rdynamic -lm -ldl
 ```
-# Linux
-gcc -std=c11 -O2 -pthread -rdynamic -DJUST_NO_SQLITE -Imbedtls/include just.c main.c \
-    -o just -Lmbedtls/library -lmbedtls -lmbedx509 -lmbedcrypto -ldl -lm
+`src/just.c` includes `re.c` itself. `-rdynamic` lets plugins see the host API.
 
-# Windows (MinGW)
-gcc -std=c11 -O2 -pthread -Wl,--export-all-symbols -DJUST_NO_SQLITE -Imbedtls\include just.c main.c \
-    -o just.exe -Lmbedtls\library -lmbedtls -lmbedx509 -lmbedcrypto -lws2_32 -lm
-```
+Layout: `src/` core, `libs/` optional libraries, `tests/`, `docs/`.
 
-> `-DJUST_NO_TLS` is **not** passed — HTTPS is included when mbedTLS libraries are present.
+## Upgrading from 1.x
 
----
+2.0 replaces the evaluator with a real parser and AST interpreter. Scripts that follow the documented language keep working, and run roughly 4–8× faster. Things that behave differently:
 
-### 4. Everything together — SQLite + HTTPS
+| 1.x | 2.0 |
+|---|---|
+| Undefined variables / functions silently gave `null` | runtime error (`--lenient` restores the old behaviour) |
+| Closures copied variables at creation | closures share variables by reference |
+| Blocks leaked their variables / loop bodies kept state between iterations | proper block scope, a fresh scope per iteration; closures created in a `for (let i...)` loop each get their own `i` |
+| `func` had to be declared before use | declarations are hoisted |
+| `a && b` evaluated both sides | short-circuit |
+| `-x` modified `x`; `-o.v`, `!o.f` returned `null` | fixed |
+| `m[i][j] = v`, `o.a.b = v`, `a.l[i] = v` silently did nothing | work |
+| `o.f()` and `f()()` unsupported | supported (with `this`) |
+| `sort` ignored the comparator and only sorted numbers | stable sort with comparator, strings too |
+| Errors printed immediately even when caught; errors inside built-ins only printed | printed only if uncaught, with a call stack; built-in errors are catchable exceptions |
+| `a && b` / `a \|\| b` gave `true`/`false` | return the deciding operand |
+| Strings were byte arrays (`len("é") == 2`) | `len`, `.length`, `s[i]`, `substr`, `slice`, `index_of`, `pad_*` and `for-in` work on characters |
+| Sorting, callbacks and `map`/`filter` ran with the GC disabled | the GC runs normally everywhere |
+| Script mode printed a banner | quiet; exit code 1 on error |
+| GC only ran between top-level statements | runs inside functions and long loops |
+| Call depth 150 | 1000 by default (100000 in the `just` executable), guarded against C stack overflow |
 
-**Full build (~1.93 MB).** Requires both `src/sqlite3.c` and built mbedTLS libraries.
+For C hosts: `Value`/`JustState` changed layout (rebuild plugins against the new `just.h`), `Value.data.lambda` now holds an AST node and a scope, and `random(min, max)` is `[min, max)`.
 
-```
-# Linux
-gcc -std=c11 -O2 -pthread -rdynamic -Imbedtls/include just.c main.c \
-    -o just -Lmbedtls/library -lmbedtls -lmbedx509 -lmbedcrypto -ldl -lm
-
-# Windows (MinGW)
-gcc -std=c11 -O2 -pthread -Wl,--export-all-symbols -Imbedtls\include just.c main.c \
-    -o just.exe -Lmbedtls\library -lmbedtls -lmbedx509 -lmbedcrypto -lws2_32 -lm
-```
-
-> Neither `-DJUST_NO_SQLITE` nor `-DJUST_NO_TLS` is passed — both are included.
-
----
-
-### Quick reference: build variants
-
-| Variant | Binary size | Linux command | Windows command |
-|---------|-------------|---------------|-----------------|
-| **Core only** | ~167 KB | `gcc -std=c11 -O2 -pthread -rdynamic -DJUST_NO_SQLITE -DJUST_NO_TLS just.c main.c -o just -ldl -lm` | `gcc -std=c11 -O2 -pthread -Wl,--export-all-symbols -DJUST_NO_SQLITE -DJUST_NO_TLS just.c main.c -o just.exe -lws2_32 -lm` |
-| **+ SQLite** | ~1.22 MB | `gcc -std=c11 -O2 -pthread -rdynamic -DJUST_NO_TLS just.c main.c -o just -ldl -lm` | `gcc -std=c11 -O2 -pthread -Wl,--export-all-symbols -DJUST_NO_TLS just.c main.c -o just.exe -lws2_32 -lm` |
-| **+ HTTPS** | ~902 KB | `gcc -std=c11 -O2 -pthread -rdynamic -DJUST_NO_SQLITE -Imbedtls/include just.c main.c -o just -Lmbedtls/library -lmbedtls -lmbedx509 -lmbedcrypto -ldl -lm` | `gcc -std=c11 -O2 -pthread -Wl,--export-all-symbols -DJUST_NO_SQLITE -Imbedtls\include just.c main.c -o just.exe -Lmbedtls\library -lmbedtls -lmbedx509 -lmbedcrypto -lws2_32 -lm` |
-| **Full** (SQL + HTTPS) | ~1.93 MB | `gcc -std=c11 -O2 -pthread -rdynamic -Imbedtls/include just.c main.c -o just -Lmbedtls/library -lmbedtls -lmbedx509 -lmbedcrypto -ldl -lm` | `gcc -std=c11 -O2 -pthread -Wl,--export-all-symbols -Imbedtls\include just.c main.c -o just.exe -Lmbedtls\library -lmbedtls -lmbedx509 -lmbedcrypto -lws2_32 -lm` |
-
----
-
-### Or just double-click the script (Windows)
-
-```
-build.bat
-```
-
-It asks two simple yes/no questions (SQLite? HTTPS?) and builds `just.exe` for you — no need to remember any of the commands above. If something's missing, it tells you clearly what and where, instead of a confusing wall of linker errors.
-
-### Turning SQLite/HTTPS off on purpose
-
-Add `-DJUST_NO_SQLITE` and/or `-DJUST_NO_TLS` to any command above if you want to build without them even though the files are present.
-
----
-
-## Project Status
-
-Just is under active development, now at **version 1.0.0** — the first public release. It handles real tasks — HTTP(S) requests, JSON processing, file I/O, SQLite databases, regex, C plugins — with structured error handling, closures, thread safety, and a capability-based sandbox for running untrusted scripts safely. The entire language can still be learned in a couple of evenings. Fully open to contributions: libraries, plugins, documentation, ideas.
-
-### Highlights in v1.0.0
-
-- **First public release** — versioning reset to 1.0.0
-- **Regex**, built into the core with zero setup
-- **HTTPS**, optional at build time via mbedTLS (certificate verification not yet implemented — see [HTTPS](#https-optional-mbedtls))
-- **Thread-safe interpreter instances** — one `JustState` can now be called safely from multiple threads
-- **`just_call()`** — call a Just function from C repeatedly without re-parsing a call string each time
-- **Structured error handling** — `try`/`catch`/`finally`/`throw`, catchable division-by-zero and stack-overflow errors instead of crashes
-- **Closures & lambdas** — `func(x) { ... }` expressions with capture-by-value
-- **Capability-based sandboxing** — `just_init_ex()` with `JUST_CAP_EXEC/FILES/NET/PLUGIN/DB`
-- **Resource limits** — configurable iteration, call-depth, and token caps for untrusted scripts
-- **Expanded standard library** — `reduce`, `find`, `slice`, `concat`, `unique`, `sum`, `clamp`, `pad_start`/`pad_end`, `entries`, `merge`, and more
-- **Negative array indexing** — `arr[-1]`
-- **Zero-dependency SQLite**, still optional at build time
-- **Single binary**, still no runtime, no package manager
-- **C embeddable**, still easy to integrate into any C/C++ project
-
-Bugs, suggestions, and contributions are welcome.
-
----
-
-## License
-
-MIT © 2026 T-bit/BDD — Beyond Digital Dominance
+## Known limits
+- `repeat` caps the count at 10000. Printing and JSON stop at 200 levels of nesting.
+- **Not safe for untrusted scripts yet.** Capabilities block access to files, processes and the network, but there is no memory limit (a script that keeps doubling a string can crash the process) and the loop limit is per loop, so nested loops can hang the host. The limit error can also be caught by `try`.
+- The garbage collector is stop-the-world (mark & sweep). It is paced by the live heap size, so pauses stay short for game-sized heaps (about 1 ms per 10 000 live values) but grow with very large ones.
+- Strings are NUL-terminated C strings: a `\0` character cannot be stored in one. Case conversion, `trim`, `upper`/`lower` work on ASCII only.
+- A `Value*` returned to C is valid only until the next call into the interpreter.
+- `switch` never falls through (by design); a `break` inside a `switch` leaves the switch, not an enclosing loop.
+- Loops stop with an error after `MAX_ITERATIONS` (100 million) iterations, as a sandbox safety net.

@@ -2,8 +2,12 @@
 #define JUST_H
 
 #ifndef _WIN32
-    #define _POSIX_C_SOURCE 200809L
-    #define _DEFAULT_SOURCE
+    #ifndef _POSIX_C_SOURCE
+        #define _POSIX_C_SOURCE 200809L
+    #endif
+    #ifndef _DEFAULT_SOURCE
+        #define _DEFAULT_SOURCE
+    #endif
 #endif
 
 #include <stdint.h>
@@ -17,21 +21,14 @@
 #include <sys/stat.h>
 
 #ifdef _WIN32
-    #define WIN32_LEAN_AND_MEAN
-    #include <winsock2.h>
-    #include <ws2tcpip.h>
-    #pragma comment(lib, "ws2_32.lib")
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
     #include <windows.h>
 #else
     #include <dlfcn.h>
     #include <pthread.h>
-    #include <sys/socket.h>
-    #include <arpa/inet.h>
-    #include <netdb.h>
     #include <unistd.h>
-    #define SOCKET int
-    #define INVALID_SOCKET -1
-    #define closesocket close
 #endif
 
 #ifndef MAX_CODE
@@ -70,7 +67,7 @@
 #define JUST_CAP_ALL     (~0)
 #ifndef MAX_CALL_DEPTH
 
-    #define MAX_CALL_DEPTH 150
+    #define MAX_CALL_DEPTH 100000
 #endif
 
 typedef struct Value Value;
@@ -83,6 +80,7 @@ typedef void (*RegisterFunc)(const char*, NativeFunc);
 struct GCNode {
     Value *value;
     GCNode *next;
+    JustState *owner;   /* so host-API setters can adopt children into the right GC */
 };
 
 typedef enum {
@@ -107,6 +105,20 @@ struct Value {
             char **keys;
             Value **values;
             int count, capacity;
+            // Hash index for O(1) get/set/has, added to support dynamic
+            // (runtime-computed) key lookup at real-dict speed instead of
+            // linear scan. Parallel to keys/values, NOT a replacement for
+            // them: keys/values stay insertion-ordered (JSON export,
+            // clone, keys()/values()/merge()/entries() all still iterate
+            // those arrays directly and are completely unaffected).
+            // hash_slots[i] holds the record's index into keys/values, or
+            // -1 for an empty slot. Open addressing, linear probing, power-
+            // of-two sized, rehashed on growth. No delete/tombstone support
+            // needed: Just has no object-key-delete builtin as of this
+            // writing (only array_pop mutates in place; if one gets added
+            // later, this table will need tombstone slots, not blind clear).
+            int *hash_slots;
+            int hash_capacity;
         } object;
         struct {
             Value **items;
@@ -114,14 +126,13 @@ struct Value {
         } array;
         NativeFunc native_func;
         struct {
-            int body_start, body_end;
-            char **params;
-            int param_count;
-            Value *captured;
+            void *node;   /* AST function node (owned by its Program) */
+            void *env;    /* defining scope, captured BY REFERENCE */
         } lambda;
     } data;
     bool marked;
     bool is_lambda;
+    bool pooled;   /* allocated from the interpreter's value pool */
 };
 
 typedef enum {
@@ -133,27 +144,22 @@ typedef enum {
 
 } ControlFlow;
 
-typedef struct {
-    char *name;
-    Value *value;
-    bool constant;
-} Variable;
+typedef struct Env Env;
 
 typedef struct {
     char *name;
-    char **params;
-    int param_count;
-    int body_start;
-    int body_end;
+    const char *iname;      /* interned name (pointer-comparable) */
     bool is_native;
     NativeFunc native_func;
 } Function;
 
-typedef struct {
-    Variable *vars;
-    int var_count;
-    int var_capacity;
-} Scope;
+/* Per-interpreter data owned by a library; destroyed by just_destroy(). */
+typedef struct JustLibData {
+    char *key;
+    void *data;
+    void (*destroy)(void *);
+    struct JustLibData *next;
+} JustLibData;
 
 struct JustState {
 
@@ -161,47 +167,80 @@ struct JustState {
     GCNode *gc_tail;
     int gc_count;
     int total_allocations;
-    int gc_threshold;
+    int gc_threshold;             /* Current allocation interval. */
+    int gc_base_threshold;        /* User-configured minimum interval. */
+    uint64_t gc_collections;
+    size_t gc_last_scanned;
+    size_t gc_last_live;
+    size_t gc_last_swept;
+    size_t gc_last_allocations;
+    /* Wall-clock diagnostics; nanoseconds from the portable C11 UTC clock.
+       These are profiling signals, not a hard real-time guarantee. */
+    uint64_t gc_last_duration_ns;
+    uint64_t gc_total_duration_ns;
+    uint64_t gc_max_duration_ns;
 
-    Scope **scopes;
-    int scope_depth;
-    int scope_capacity;
+    /* Reusable mark worklist. Keeping capacity between collections avoids
+       allocator traffic inside repeated stop-the-world GC cycles. */
+    Value **gc_worklist;
+    size_t gc_worklist_capacity;
 
-    Function *funcs;
+    /* lexical environments (closures capture them by reference) */
+    Env *global_env;
+    Env *cur_env;
+    Env *env_head;          /* all environments, for GC */
+    int env_count;
+    Env **eroots;           /* saved environments of active calls/blocks (GC roots) */
+    int en;
+    Value **troots;         /* temporaries held by the evaluator (GC roots, also call arguments) */
+    int tn;
+    Value *null_v, *true_v, *false_v;   /* immortal singletons */
+    void *intern_tab;
+    const char *s_this;
+
+    Function *funcs;        /* native function registry */
     int func_count;
     int func_capacity;
+    int *fhash;
+    int fhash_cap;
 
-    char **tokens;
-    int token_count;
-    int token_capacity;
-    int *token_lines;
-    bool token_limit_hit;
+    void *programs;         /* parsed programs kept alive because closures reference them */
+    char *stack_base;       /* address of a local in the outermost API call (stack-depth guard) */
+    size_t stack_limit;     /* max bytes of C stack the interpreter may use */
+    void *vpool_free;
+    void *vpool_chunks;
 
     ControlFlow current_flow;
     Value *return_value;
     char *error_message;
     Value *error_value;
+    char *error_trace;
+    int error_line;
+    int try_depth;
+    bool had_error;
+    bool strict;            /* undefined variables / functions / null member access are errors */
+    Value *last_value;      /* value of the last expression statement */
+    const char *script_name;
+    char *base_dir;
     int call_depth;
     const char *call_stack[MAX_CALL_DEPTH];
 
     int current_line;
-    bool winsock_initialized;
     void **loaded_plugins;
     int loaded_plugin_count;
 
     bool builtins_registered;
-    char *imported_files[100];
+    char **imported_files;
     int imported_file_count;
+    int imported_cap;
 
-    void **handles;
-    int handle_count;
-    int handle_capacity;
+    JustLibData *lib_data;
 
     uint32_t rand_seed;
     int capabilities;
 
     int max_iterations;
-    int max_call_depth;
+    int max_call_depth;   /* default 1000; also limited by stack_limit */
     long max_tokens;
 
 #ifdef _WIN32
@@ -249,6 +288,12 @@ int just_gc_get_allocations(JustState *j);
 void just_set_max_iterations(JustState *j, int n);
 void just_set_max_call_depth(JustState *j, int n);
 void just_set_max_tokens(JustState *j, long n);
+void just_set_strict(JustState *j, bool strict);
+void just_set_stack_limit(JustState *j, size_t bytes);
+void just_set_args(JustState *j, int argc, char **argv);
+void just_set_script_name(JustState *j, const char *name);
+bool just_had_error(JustState *j);
+Value* just_call_value(JustState *j, Value *fn, Value **args, int argc);
 
 Value* just_object_new(JustState *j);
 void just_object_set(Value *obj, const char *key, Value *val);
@@ -267,6 +312,20 @@ char* just_to_string(JustState *j, Value *v);
 
 void just_set_debug(JustState *j, bool on);
 void just_print_state(JustState *j);
+
+/* ---------- for libraries (see docs/writing-libraries.md) ---------- */
+/* A plugin exports `int just_plugin_init(JustState *j)` and returns JUST_PLUGIN_ABI. */
+#define JUST_PLUGIN_ABI 2
+#ifdef _WIN32
+    #define JUST_PLUGIN_EXPORT __declspec(dllexport)
+#else
+    #define JUST_PLUGIN_EXPORT __attribute__((visibility("default")))
+#endif
+
+void  just_error(JustState *j, const char *msg);   /* raise a catchable script error */
+bool  just_has_capability(JustState *j, int cap);
+void* just_get_lib_data(JustState *j, const char *key);
+bool  just_set_lib_data(JustState *j, const char *key, void *data, void (*destroy)(void *));
 
 const char* just_version(void);
 int just_version_major(void);

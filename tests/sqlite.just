@@ -1,0 +1,21 @@
+assert(load_plugin("just_sqlite"), "cannot load just_sqlite")
+let db = db_open(":memory:")
+assert(db_exec(db, "CREATE TABLE p (id INTEGER PRIMARY KEY, name TEXT, hp REAL)"), "create")
+let st = db_prepare(db, "INSERT INTO p (name, hp) VALUES (?, ?)")
+db_bind(st, 1, "or" + "c")
+db_bind(st, 2, 30)
+gc()
+db_step(st)
+db_finalize(st)
+assert(db_last_insert_id(db) == 1 && db_changes(db) == 1, "insert")
+assert(db_query(db, "SELECT name FROM p")[0].name == "orc", "query")
+let sel = db_prepare(db, "SELECT hp FROM p")
+assert(db_step(sel).hp == 30 && db_step(sel) == null, "step")
+
+func fails(f) { try { f() } catch (e) { return true } return false }
+assert(fails(() => db_step(db)), "database used as statement")
+assert(fails(() => db_query(sel, "SELECT 1")), "statement used as database")
+assert(fails(() => db_query(99, "SELECT 1")), "unknown handle")
+assert(fails(() => db_query(db, "SELECT * FROM missing")), "sql error")
+// `sel` and `db` are left open: just_destroy must release them.
+print("sqlite: OK")
